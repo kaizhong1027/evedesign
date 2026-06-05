@@ -1,0 +1,13 @@
+[project]
+name = "esm-if1"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "numpy",
+  "pandas",
+  "tqdm",
+  "torch",
+  "fair-esm",
+  "biotite",
+  "evedesign",
+]
