@@ -1,0 +1,13 @@
+[project]
+name = "msa-pairformer"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "numpy",
+  "pandas",
+  "tqdm",
+  "torch",
+  "msa-pairformer",
+  "huggingface-hub",
+  "evedesign",
+]
