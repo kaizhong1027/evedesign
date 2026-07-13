@@ -33,6 +33,10 @@ Notes / pitfalls
       export TMPDIR=/path/to/big_disk/tmp
 - hhfilter/hhsuite: the original repo uses hhfilter by default, but this wrapper defaults
   to diverse_select_method="greedy" to avoid requiring an external hhfilter binary.
+- msa_file (optional): if provided, the raw A3M file is passed directly to MSA_Pairformer,
+  bypassing EVEdesign's Sequences -> A3M conversion. This is recommended when the MSA
+  contains sequences of variable length (e.g. fragments), as EVEdesign's alignment check
+  requires all sequences to have the same number of match states.
 """
 
 from __future__ import annotations
@@ -75,7 +79,7 @@ class MSAPairformer(BaseModel, Scorer):
     name: str = "MSA Pairformer"
     citations: list[str] = ["doi:10.1101/2025.08.02.668173"]
 
-    # Core properties (similar “shape” to other fixed-length scorers)
+    # Core properties (similar "shape" to other fixed-length scorers)
     requires_target: bool = True
     requires_fixed_length: bool = True
     handles_deletions: bool = False
@@ -92,6 +96,7 @@ class MSAPairformer(BaseModel, Scorer):
         self,
         weights_dir: str | os.PathLike | None = None,
         hf_token: str | None = None,
+        msa_file: str | os.PathLike | None = None,
         max_msa_depth: int = 512,
         diverse_select_method: Literal["greedy", "hhfilter"] = "greedy",
         keep_model_after_build: bool = False,
@@ -104,6 +109,12 @@ class MSAPairformer(BaseModel, Scorer):
             Optional directory to store/load downloaded weights (avoids re-downloading).
         hf_token
             Optional HuggingFace token for login (only needed for private / rate-limited setups).
+        msa_file
+            Optional path to a raw A3M/FASTA MSA file. If provided, this file is passed
+            directly to MSA_Pairformer instead of converting system[0].sequences to A3M.
+            Recommended when the MSA contains variable-length fragments, as MSA_Pairformer
+            handles these natively while EVEdesign's Sequences class requires uniform
+            match-state counts.
         max_msa_depth
             Number of sequences to keep after subsampling/diversification.
         diverse_select_method
@@ -118,6 +129,7 @@ class MSAPairformer(BaseModel, Scorer):
 
         self.weights_dir = weights_dir
         self.hf_token = hf_token
+        self.msa_file = msa_file
         self.max_msa_depth = max_msa_depth
         self.diverse_select_method = diverse_select_method
         self.keep_model_after_build = keep_model_after_build
@@ -191,9 +203,15 @@ class MSAPairformer(BaseModel, Scorer):
         status_callback: StatusCallback | None = None,
     ) -> Self:
         """
-        Bind this scorer to a specific system and precompute/caches log-probs.
+        Bind this scorer to a specific system and precompute/cache log-probs.
 
         After build(), score() is fast because it only computes ΔlogP from cached log_probs.
+
+        MSA source priority:
+          1. msa_file (if provided) — raw A3M passed directly to MSA_Pairformer.
+             Recommended for MSAs with variable-length fragments.
+          2. system[0].sequences — converted to A3M text via to_a3m() and written
+             to a temporary file.
         """
         self.can_model_or_raise(system, data)
         self._system = system
@@ -202,59 +220,69 @@ class MSAPairformer(BaseModel, Scorer):
         # WT representative sequence (string)
         self._wt = "".join(target.rep)
 
-        # Convert EVEdesign MSA -> A3M text (same approach as EVmutation2 wrapper)
-        msa_a3m = target.sequences.to_a3m()
-        a3m_lines = "".join(f">{s.id_}\n{s.seq}\n" for s in msa_a3m.seqs)
-
-        # MSA_Pairformer expects a file path -> write A3M to a temporary file
-        tmpdir = os.environ.get("TMPDIR", None)
-        with NamedTemporaryFile(mode="w", suffix=".a3m", delete=True, dir=tmpdir) as f:
-            f.write(a3m_lines)
-            f.flush()
-
-            # Subsample/diversify MSA (greedy by default; hhfilter requires external binary)
-            msa_obj = MSA(
-                msa_file_path=f.name,
+        # Helper: build MSA object from a file path
+        def _build_msa_obj(msa_path: str) -> MSA:
+            return MSA(
+                msa_file_path=msa_path,
                 max_seqs=self.max_msa_depth,
                 max_length=len(self._wt),
                 diverse_select_method=self.diverse_select_method,
             )
 
-            # Tokenize MSA and make one-hot (shape: [1, N, L, V])
-            msa_tok = msa_obj.diverse_tokenized_msa  # [N, L]
-            msa_1hot = torch.nn.functional.one_hot(
-                msa_tok, num_classes=len(aa2tok_d)
-            ).unsqueeze(0).float()
+        tmpdir = os.environ.get("TMPDIR", None)
 
-            # Prepare masks expected by Pairformer
-            mask, msa_mask, full_mask, pairwise_mask = prepare_msa_masks(msa_tok.unsqueeze(0))
-            mask = mask.to(self.device)
-            msa_mask = msa_mask.to(self.device)
-            full_mask = full_mask.to(self.device)
-            pairwise_mask = pairwise_mask.to(self.device)
+        if self.msa_file is not None:
+            # Use raw MSA file directly — MSA_Pairformer handles variable-length seqs natively.
+            # This avoids alignment corruption that can occur when EVEdesign's Sequences class
+            # pads or filters sequences to enforce uniform match-state counts.
+            msa_obj = _build_msa_obj(str(self.msa_file))
+        else:
+            # Convert EVEdesign MSA -> A3M text (same approach as EVmutation2 wrapper)
+            msa_a3m = target.sequences.to_a3m()
+            a3m_lines = "".join(f">{s.id_}\n{s.seq}\n" for s in msa_a3m.seqs)
 
-            msa_1hot = msa_1hot.to(self.device)
-            if self.device != "cpu":
-                msa_1hot = msa_1hot.to(torch.bfloat16)
+            # MSA_Pairformer expects a file path -> write A3M to a temporary file
+            with NamedTemporaryFile(mode="w", suffix=".a3m", delete=True, dir=tmpdir) as f:
+                f.write(a3m_lines)
+                f.flush()
+                msa_obj = _build_msa_obj(f.name)
 
-            # Load model weights only inside this context (consistent with other wrappers)
-            with model_param_context(self._load_model, self._delete_model, self.keep_model_after_build):
-                assert self.model is not None
-                with torch.no_grad():
-                    out = self.model(
-                        msa=msa_1hot,
-                        mask=mask,
-                        msa_mask=msa_mask,
-                        full_mask=full_mask,
-                        pairwise_mask=pairwise_mask,
-                        complex_chain_break_indices=None,  # single-chain default
-                        return_contacts=False,
-                        query_only=True,
-                    )
+        # Tokenize MSA and make one-hot (shape: [1, N, L, V])
+        msa_tok = msa_obj.diverse_tokenized_msa  # [N, L]
+        msa_1hot = torch.nn.functional.one_hot(
+            msa_tok, num_classes=len(aa2tok_d)
+        ).unsqueeze(0).float()
 
-                    # Cache per-position log-probs on CPU for later scoring
-                    logits = out["logits"][0].float()          # [L, V]
-                    self._log_probs = torch.log_softmax(logits, dim=-1).cpu()
+        # Prepare masks expected by Pairformer
+        mask, msa_mask, full_mask, pairwise_mask = prepare_msa_masks(msa_tok.unsqueeze(0))
+        mask = mask.to(self.device)
+        msa_mask = msa_mask.to(self.device)
+        full_mask = full_mask.to(self.device)
+        pairwise_mask = pairwise_mask.to(self.device)
+
+        msa_1hot = msa_1hot.to(self.device)
+        if self.device != "cpu":
+            msa_1hot = msa_1hot.to(torch.bfloat16)
+
+        # Load model weights only inside this context (consistent with other wrappers)
+        with model_param_context(self._load_model, self._delete_model, self.keep_model_after_build):
+            assert self.model is not None
+            with torch.no_grad():
+                out = self.model(
+                    msa=msa_1hot,
+                    mask=mask,
+                    msa_mask=msa_mask,
+                    full_mask=full_mask,
+                    pairwise_mask=pairwise_mask,
+                    complex_chain_break_indices=None,  # single-chain default
+                    return_contacts=False,
+                    query_only=True,
+                )
+
+                # Cache per-position log-probs on CPU for later scoring
+                # out["logits"][0] shape is [1, L, V] when query_only=True -> squeeze to [L, V]
+                logits = out["logits"][0].float().squeeze(0)  # [L, V]
+                self._log_probs = torch.log_softmax(logits, dim=-1).cpu()
 
         return self
 
@@ -286,7 +314,7 @@ class MSAPairformer(BaseModel, Scorer):
             if len(seq) != len(wt):
                 raise ValueError("MSA Pairformer wrapper currently requires fixed-length sequences.")
 
-            # Sum log-odds over mutated positions
+            # Sum log-odds over mutated positions only (WT positions contribute 0)
             s = 0.0
             for pos, (a_wt, a_mut) in enumerate(zip(wt, seq)):
                 if a_mut == a_wt:

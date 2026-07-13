@@ -253,9 +253,10 @@ class ESMIF1(BaseModel, Scorer, Generator, MutationScorer, ConditionalMutationSc
                     if len(seq) != len(self._native_seq):
                         raise ValueError("Sequence length does not match structure length")
 
-                    ll, _ = if_util.score_sequence(
-                        self.model, self.alphabet, self._coords, seq, temperature=self.temperature
-                    )
+
+                    ll, _ = if_util.score_sequence(                   
+                         self.model, self.alphabet, self._coords, seq                 
+                           )
                     scores.append(float(ll))
 
         return np.asarray(scores, dtype=float)
